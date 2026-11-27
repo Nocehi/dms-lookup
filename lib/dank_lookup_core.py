@@ -923,12 +923,20 @@ def detect_features(text: str) -> dict[str, Any]:
     has_katakana = any("\u30a0" <= ch <= "\u30ff" or "\uff66" <= ch <= "\uff9f" for ch in value)
     has_kana = has_hiragana or has_katakana
     has_latin = any("LATIN" in unicodedata.name(ch, "") and ch.isalpha() for ch in value)
+    has_greek = any("GREEK" in unicodedata.name(ch, "") and ch.isalpha() for ch in value)
+    has_cyrillic = any("CYRILLIC" in unicodedata.name(ch, "") and ch.isalpha() for ch in value)
     has_cantonese_marker = any(ch in CANTONESE_MARKERS for ch in value) or any(
         phrase in value for phrase in CANTONESE_PHRASES
     )
     scripts = [
         name
-        for name, present in (("han", has_han), ("kana", has_kana), ("latin", has_latin))
+        for name, present in (
+            ("han", has_han),
+            ("kana", has_kana),
+            ("latin", has_latin),
+            ("greek", has_greek),
+            ("cyrillic", has_cyrillic),
+        )
         if present
     ]
     classes = list(scripts)
@@ -946,6 +954,8 @@ def detect_features(text: str) -> dict[str, Any]:
         "has_hiragana": has_hiragana,
         "has_katakana": has_katakana,
         "has_latin": has_latin,
+        "has_greek": has_greek,
+        "has_cyrillic": has_cyrillic,
         "has_cantonese_marker": has_cantonese_marker,
         "scripts": scripts,
         "classes": classes,

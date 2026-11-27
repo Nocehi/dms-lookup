@@ -144,6 +144,41 @@ class DetectionRoutingTests(unittest.TestCase):
         self.assertEqual(candidate_modes(cfg, first), candidate_modes(cfg, second))
         self.assertEqual(candidate_modes(cfg, first), ["han", "en", "ja", "yue"])
 
+    def test_greek_and_cyrillic_script_detection_and_custom_routing(self):
+        cfg = config_for_tests()
+        cfg["modes"]["el"] = {
+            "label": "Ελληνικά",
+            "enabled": True,
+            "default_for": ["greek"],
+            "sources": [{"name": "LSJ Greek", "when": "greek", "exact_only": True}],
+        }
+        cfg["modes"]["ru"] = {
+            "label": "Русский",
+            "enabled": True,
+            "default_for": ["cyrillic"],
+            "sources": [{"name": "Ru-En Custom", "when": "cyrillic", "exact_only": True}],
+        }
+
+        greek = detect_features("ἀλήθεια")
+        self.assertTrue(greek["has_greek"])
+        self.assertFalse(greek["has_cyrillic"])
+        self.assertEqual(greek["scripts"], ["greek"])
+        self.assertNotIn("unknown", greek["classes"])
+        self.assertEqual(candidate_modes(cfg, greek), ["el"])
+
+        cyrillic = detect_features("Достоевский")
+        self.assertTrue(cyrillic["has_cyrillic"])
+        self.assertFalse(cyrillic["has_greek"])
+        self.assertEqual(cyrillic["scripts"], ["cyrillic"])
+        self.assertNotIn("unknown", cyrillic["classes"])
+        self.assertEqual(candidate_modes(cfg, cyrillic), ["ru"])
+
+        mixed_a = detect_features("λόγος logos")
+        mixed_b = detect_features("logos λόγος")
+        self.assertEqual(mixed_a, mixed_b)
+        self.assertIn("mixed", mixed_a["classes"])
+        self.assertEqual(candidate_modes(cfg, mixed_a), ["en", "el"])
+
     def test_kana_boosts_ja_without_hiding_other_exact_modes(self):
         query = "猫かな"
         responses = {

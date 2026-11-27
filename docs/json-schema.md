@@ -77,7 +77,7 @@ fallback; fresh configs explicitly set `exact_only`.
 | `query_truncated` | boolean | True only when an over-4096-character direct request was rejected; no backend call is made. |
 | `request_id` | string | Correlation id. |
 | `sequence` | integer | Ordering value. |
-| `features` | object | Order-independent script flags/classes (`han`, `kana`, `latin`, `mixed`, `cantonese_marker`, `unknown`). |
+| `features` | object | Order-independent script flags/classes (`han`, `kana`, `latin`, `greek`, `cyrillic`, `mixed`, `cantonese_marker`, `unknown`), plus boolean flags (`has_han`, `has_kana`, `has_hiragana`, `has_katakana`, `has_latin`, `has_greek`, `has_cyrillic`, `has_cantonese_marker`). |
 | `candidate_modes` | string[] | Legal configured modes for the detected features, before result filtering. |
 | `installed_modes` | string[] | Modes with at least one detected local source. |
 | `unavailable_modes` | string[] | Configured modes with no detected local source. |

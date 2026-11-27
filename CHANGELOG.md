@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Extend `detect_features()` in `lib/dank_lookup_core.py` to detect Greek
+  (`has_greek` / `greek`) and Cyrillic (`has_cyrillic` / `cyrillic`) scripts so
+  user-installed Greek/Cyrillic StarDict dictionaries can be routed via
+  `default_for` and `when` rules without modifying built-in defaults.
 - Simplify release evidence: bind it to a Git commit and tree hash, build the
   bundle source with `git archive` (untracked files can no longer enter it),
   run automated evidence in a temporary worktree with the commands fixed in

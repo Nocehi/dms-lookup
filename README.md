@@ -116,7 +116,10 @@ not a launcher provider. Standalone remains independently usable.
 
 The installed version-2 config has four canonical mode ids: `han`, `en`, `ja`,
 and `yue`. Legacy user configs with ids such as `en-en` or `han-en` continue to
-load unchanged; the UI treats mode ids generically.
+load unchanged; the UI treats mode ids generically. Script detection also
+recognises `greek` and `cyrillic` (`has_greek`, `has_cyrillic`), so
+user-installed Greek or Cyrillic StarDict dictionaries can be routed in custom
+modes via `default_for` and source `when` rules.
 
 ```bash
 sdcv --list-dicts
