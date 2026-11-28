@@ -40,12 +40,16 @@ from dank_lookup_core import (  # noqa: E402
     source_exact_only,
 )
 from dank_lookup_sdcv_stdin import (  # noqa: E402
+    MAX_SDCV_QUERY_BYTES,
     STDERR_CAP_BYTES,
     SdcvProtocolError,
     SdcvSession,
+    build_fuzzy_frame,
+    normalise_sdcv_query,
     parse_empty_eof,
     parse_frame,
     parse_protocol_stdout,
+    plan_exact_frame,
     protocol_argv,
     run_bounded_protocol,
 )
@@ -1203,6 +1207,73 @@ while :; do
     esac
 done
 """
+
+
+class SdcvSyntaxFramePlanningTests(unittest.TestCase):
+    """Pure-function unit tests for sdcv query normalisation and frame builders."""
+
+    def test_normalise_folds_whitespace_without_nfkc(self):
+        self.assertEqual(normalise_sdcv_query("  hello\t\r\nworld  "), ("hello world", None))
+        self.assertEqual(
+            normalise_sdcv_query("a\x0bb\x0cc\u0085d\u2028e\u2029f"),
+            ("a b c d e f", None),
+        )
+        # Combining marks, polytonic Greek, and compatibility characters must not be NFKC-rewritten.
+        for sample in (
+            "e\u0301",
+            "\u00e9",
+            "\u1f04\u03bd\u03b8\u03c1\u03c9\u03c0\u03bf\u03c2",
+            "\u03b1\u0313\u0301\u03bd\u03b8\u03c1\u03c9\u03c0\u03bf\u03c2",
+            "\u1fbe",
+            "\uff0a\uff1f",
+            "\u2126",
+        ):
+            self.assertEqual(normalise_sdcv_query(sample), (sample, None))
+
+    def test_normalise_rejects_control_characters_and_empty(self):
+        for bad in ("\x00", "a\x00b", "\x04", "\x1b[A", "a\x07b", "a\x7fb", "\x80", "\x9f", "  \x1b  "):
+            self.assertEqual(normalise_sdcv_query(bad), (None, "control_character"), msg=repr(bad))
+        for empty in ("", "   ", "\t\n\r\x0b\x0c\u0085\u2028\u2029"):
+            self.assertEqual(normalise_sdcv_query(empty), (None, "empty_after_normalise"), msg=repr(empty))
+
+    def test_plan_exact_frame_rejects_sdcv_meta_syntax(self):
+        for rejected in ("*", "?", "a*b", "a?b", r"\*", r"\?", r"a\*b", "/x", "|x", "  /x", "\t|x"):
+            self.assertEqual(plan_exact_frame(rejected), (None, "unsupported_query_syntax"), msg=repr(rejected))
+
+    def test_plan_exact_frame_allows_literals_and_fullwidth(self):
+        for allowed in (r"a\b", "a\\", "\\", "x/y", "x|y", "＊", "？", "a＊b", "a？b", "Linux", "run"):
+            self.assertEqual(plan_exact_frame(allowed), (allowed, None), msg=repr(allowed))
+        self.assertEqual(plan_exact_frame("  x/y\tz  "), ("x/y z", None))
+
+    def test_plan_exact_frame_enforces_byte_limit(self):
+        exact_limit = "a" * MAX_SDCV_QUERY_BYTES
+        self.assertEqual(plan_exact_frame(exact_limit), (exact_limit, None))
+        self.assertEqual(
+            plan_exact_frame("a" * (MAX_SDCV_QUERY_BYTES + 1)),
+            (None, "query_too_long_for_backend"),
+        )
+        # Multi-byte UTF-8: 1366 * 3 = 4098 bytes > 4096 even though chars < 4096.
+        self.assertEqual(plan_exact_frame("漢" * 1365), ("漢" * 1365, None))
+        self.assertEqual(plan_exact_frame("漢" * 1366), (None, "query_too_long_for_backend"))
+
+    def test_build_fuzzy_frame_prefixes_without_escaping(self):
+        self.assertEqual(build_fuzzy_frame("Linux"), ("/Linux", None))
+        self.assertEqual(build_fuzzy_frame("  a\tb  "), ("/a b", None))
+        self.assertEqual(build_fuzzy_frame("a*b"), ("/a*b", None))
+        self.assertEqual(build_fuzzy_frame("a?b"), ("/a?b", None))
+        self.assertEqual(build_fuzzy_frame("/x"), ("//x", None))
+        self.assertEqual(build_fuzzy_frame("|x"), ("/|x", None))
+        self.assertEqual(build_fuzzy_frame("＊？"), ("/＊？", None))
+        self.assertEqual(build_fuzzy_frame("\x1b[A"), (None, "control_character"))
+        self.assertEqual(build_fuzzy_frame(" \n\t "), (None, "empty_after_normalise"))
+        self.assertEqual(
+            build_fuzzy_frame("a" * MAX_SDCV_QUERY_BYTES),
+            (None, "query_too_long_for_backend"),
+        )
+        self.assertEqual(
+            build_fuzzy_frame("a" * (MAX_SDCV_QUERY_BYTES - 1)),
+            ("/" + "a" * (MAX_SDCV_QUERY_BYTES - 1), None),
+        )
 
 
 class SdcvSessionTests(unittest.TestCase):

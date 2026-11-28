@@ -22,12 +22,87 @@ from typing import Any
 
 DEFAULT_STDOUT_CAP_BYTES = 64 * 1024 * 1024
 STDERR_CAP_BYTES = 1024 * 1024
+# Verified safe on sdcv 0.5.5 + libreadline.so.8 with COLUMNS=32768 (tested up
+# to 12,288 UTF-8 bytes without truncation or horizontal-scroll echo rewrite).
+MAX_SDCV_QUERY_BYTES = 4096
 MAIN_PROMPT = b"Enter word or phrase: "
 CHOICE_PROMPT = b"Your choice[-1 to abort]: "
+
+# C0/DEL/C1 control characters excluding whitespace folded by normalise_sdcv_query
+# (\t \x09, \n \x0a, \v \x0b, \f \x0c, \r \x0d, NEL \x85).
+_DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f]")
+_FOLD_WHITESPACE_RE = re.compile(r"[ \t\n\r\x0b\x0c\u0085\u2028\u2029]+")
 
 
 class SdcvProtocolError(RuntimeError):
     pass
+
+
+def normalise_sdcv_query(query: str) -> tuple[str | None, str | None]:
+    """Validate and whitespace-normalise a query destined for sdcv stdin.
+
+    Returns ``(normalised_query, None)`` on success or ``(None, warning_code)``
+    on rejection (``control_character`` or ``empty_after_normalise``). Does NOT
+    apply NFKC so combining marks and polytonic Greek headwords stay intact.
+    """
+    raw = str(query)
+    if _DISALLOWED_CONTROL_RE.search(raw):
+        return None, "control_character"
+    normalised = _FOLD_WHITESPACE_RE.sub(" ", raw).strip()
+    if not normalised:
+        return None, "empty_after_normalise"
+    return normalised, None
+
+
+def plan_exact_frame(
+    query: str,
+    *,
+    max_bytes: int = MAX_SDCV_QUERY_BYTES,
+) -> tuple[str | None, str | None]:
+    """Single exit for building an exact-lookup sdcv stdin frame.
+
+    Per sdcv 0.5.5 probes (P1-P3):
+    - Leading ``/`` triggers fuzzy search and leading ``|`` triggers full-text
+      data search even under ``--exact-search``; ``\\/`` and ``\\|`` are not
+      unescaped by ``SimpleLookup``.
+    - ASCII ``*`` and ``?`` trigger glob expansion under ``--exact-search``;
+      ``\\*`` and ``\\?`` are not unescaped by ``SimpleLookup``.
+    - Mid-string ``/``, ``|``, ``\\``, trailing ``\\``, and full-width ``＊`` /
+      ``？`` are literal in ``qtSIMPLE`` and pass through unchanged.
+    """
+    normalised, warning = normalise_sdcv_query(query)
+    if warning is not None or normalised is None:
+        return None, warning
+    if len(normalised.encode("utf-8")) > max_bytes:
+        return None, "query_too_long_for_backend"
+    if (
+        normalised.startswith("/")
+        or normalised.startswith("|")
+        or "*" in normalised
+        or "?" in normalised
+    ):
+        return None, "unsupported_query_syntax"
+    return normalised, None
+
+
+def build_fuzzy_frame(
+    query: str,
+    *,
+    max_bytes: int = MAX_SDCV_QUERY_BYTES,
+) -> tuple[str | None, str | None]:
+    """Single exit for building a ``/fuzzy`` sdcv stdin frame.
+
+    Per sdcv 0.5.5 probe P4, a leading ``/`` routes unconditionally to
+    ``LookupWithFuzzy`` (edit distance) without glob expansion or full-text
+    search, and backslashes are treated literally rather than unescaped.
+    """
+    normalised, warning = normalise_sdcv_query(query)
+    if warning is not None or normalised is None:
+        return None, warning
+    frame = "/" + normalised
+    if len(frame.encode("utf-8")) > max_bytes:
+        return None, "query_too_long_for_backend"
+    return frame, None
 
 
 def protocol_argv(
