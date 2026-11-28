@@ -43,8 +43,12 @@ def validate_manifest(manifest: Any) -> None:
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 2:
         raise ValueError("manifest schema_version must be 2")
     modes = manifest.get("modes")
-    if not isinstance(modes, dict) or tuple(modes) != EXPECTED_MODES:
-        raise ValueError("manifest modes must be ordered han, en, ja, yue")
+    if (
+        not isinstance(modes, dict)
+        or not all(isinstance(mode, str) and mode for mode in modes)
+        or not set(EXPECTED_MODES).issubset(modes)
+    ):
+        raise ValueError("manifest modes must include han, en, ja, yue")
     dictionaries = manifest.get("dictionaries")
     if not isinstance(dictionaries, list) or not dictionaries:
         raise ValueError("manifest dictionaries must be a non-empty array")
@@ -69,7 +73,7 @@ def validate_manifest(manifest: Any) -> None:
         item_modes = item.get("modes")
         if not isinstance(item_modes, list) or not item_modes:
             raise ValueError(f"modes missing for {dictionary_id}")
-        if any(mode not in EXPECTED_MODES for mode in item_modes):
+        if any(mode not in modes for mode in item_modes):
             raise ValueError(f"unknown mode for {dictionary_id}")
 
     for mode, mode_data in modes.items():
@@ -179,8 +183,12 @@ def print_status(status: dict[str, Any], as_json: bool) -> None:
 def install_config(source: Path, destination: Path) -> bool:
     config = load_json(source)
     modes = config.get("modes") if isinstance(config, dict) else None
-    if not isinstance(modes, dict) or tuple(modes) != EXPECTED_MODES:
-        raise ValueError("default config modes must be ordered han, en, ja, yue")
+    if (
+        not isinstance(modes, dict)
+        or not all(isinstance(mode, str) and mode for mode in modes)
+        or not set(EXPECTED_MODES).issubset(modes)
+    ):
+        raise ValueError("default config modes must include han, en, ja, yue")
 
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if destination.exists():
