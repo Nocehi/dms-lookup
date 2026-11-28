@@ -97,7 +97,7 @@ fallback; fresh configs explicitly set `exact_only`.
 | `subtitle`, `body`, `truncated` | mixed | Compatibility projection of the default exact mode's preview. |
 | `config` | object | Attempted path, loaded flag, and non-sensitive warning code. |
 | `detections` | object[] | Local data detections for the whole query (may be empty); see below. A detector failure adds warning `detector_error` and never fails the lookup. |
-| `warnings` | string[] | Backend warning codes; partial success may retain warnings with `error: null`. No query content. |
+| `warnings` | string[] | Backend warning codes; partial success may retain warnings with `error: null`. No query content. Query syntax and input guard codes include `control_character`, `empty_after_normalise`, `unsupported_query_syntax`, and `query_too_long_for_backend`. |
 | `error` | object or null | Structured `{code,message}` failure. Codes include `query_too_long`, `empty_query`, `sdcv_missing`, `lookup_timeout`, and `backend_error`. Structured lookup failures are JSON results and may use process exit 0. |
 | `timing` | object | Monotonic backend start plus measured backend/total milliseconds. |
 | `runtime` | object | CLI-added retention state; `retained` is false by default. |

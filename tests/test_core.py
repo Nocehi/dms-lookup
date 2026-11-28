@@ -1275,6 +1275,293 @@ class SdcvSyntaxFramePlanningTests(unittest.TestCase):
             ("/" + "a" * (MAX_SDCV_QUERY_BYTES - 1), None),
         )
 
+    def test_session_ask_rejects_unsafe_raw_frames(self):
+        session = SdcvSession(name="sdcv", argv=["/bin/true"], environment={})
+        for bad in ("", "a\nb", "a\rb", "a\tb", "\x00", "\x04", "\x1b[A", "\u0085", "\u2028", "\u2029", "|x"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                session.ask(bad)
+        self.assertEqual(session.starts, 0)
+
+
+@unittest.skipUnless(
+    subprocess.run(["which", "sdcv"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0,
+    "real sdcv binary required",
+)
+class SdcvSyntaxBoundaryAndSessionTests(unittest.TestCase):
+    """End-to-end boundary (B01-B26) and same-session interference (S1-S6) tests against real sdcv."""
+
+    BOOK = "DANK_SYNTAX_BOUNDARY"
+
+    @classmethod
+    def setUpClass(cls):
+        from probe_sdcv_syntax import build_stardict_sorted_dictionary
+
+        cls._tempdir = tempfile.TemporaryDirectory(prefix="dank-syntax-e2e-")
+        cls.root = pathlib.Path(cls._tempdir.name)
+        cls.data_dir = cls.root / "stardict"
+        dic_dir = cls.data_dir / "dic"
+        dic_dir.mkdir(parents=True, mode=0o700)
+        build_stardict_sorted_dictionary(
+            dic_dir,
+            {
+                "bookname": cls.BOOK,
+                "sametypesequence": "m",
+                "entries": [
+                    {"word": "*", "definition": "def-star"},
+                    {"word": "?", "definition": "def-qmark"},
+                    {"word": "a*b", "definition": "def-a-star-b"},
+                    {"word": "a?b", "definition": "def-a-qmark-b"},
+                    {"word": "a\\b", "definition": "def-a-bs-b"},
+                    {"word": "a\\", "definition": "def-a-trailing-bs"},
+                    {"word": "/x", "definition": "def-slash-x"},
+                    {"word": "|x", "definition": "def-pipe-x"},
+                    {"word": "x/y", "definition": "def-x-slash-y"},
+                    {"word": "x|y", "definition": "def-x-pipe-y"},
+                    {"word": "＊", "definition": "def-fullwidth-star"},
+                    {"word": "？", "definition": "def-fullwidth-qmark"},
+                    {"word": "a b", "definition": "def-a-space-b"},
+                    {"word": "ab", "definition": "def-ab-no-space"},
+                    {"word": "a b c", "definition": "def-a-b-c"},
+                    {"word": "a b c d", "definition": "def-a-b-c-d"},
+                    {"word": "axb", "definition": "def-axb"},
+                    {"word": "Linux", "definition": "def-Linux"},
+                    {"word": "run", "definition": "def-run"},
+                    {"word": "runs", "definition": "def-runs"},
+                    {"word": "dup", "definition": "def-dup-one"},
+                    {"word": "dup", "definition": "def-dup-two"},
+                    {"word": "e\u0301", "definition": "def-e-nfd"},
+                    {"word": "\u00e9", "definition": "def-e-nfc"},
+                    {"word": "\u1f04\u03bd\u03b8\u03c1\u03c9\u03c0\u03bf\u03c2", "definition": "def-anthropos-nfc"},
+                    {"word": "\u03b1\u0313\u0301\u03bd\u03b8\u03c1\u03c9\u03c0\u03bf\u03c2", "definition": "def-anthropos-nfd"},
+                    {"word": "\u1fbe", "definition": "def-prosgegrammeni"},
+                ],
+            },
+        )
+        cls.source = {"name": cls.BOOK, "data_dir": str(cls.data_dir), "exact_only": True}
+        cls.source_related = {"name": cls.BOOK, "data_dir": str(cls.data_dir), "exact_only": False}
+        cls.config_path = cls.root / "config.json"
+        cls.config_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "stardict_data_dir": [str(cls.data_dir)],
+                    "modes": {
+                        "all": {
+                            "label": "All",
+                            "enabled": True,
+                            "default_for": ["latin", "greek", "han", "unknown"],
+                            "sources": [
+                                {"name": cls.BOOK, "when": "any", "exact_only": True, "allow_related": False}
+                            ],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tempdir.cleanup()
+
+    def _client(self) -> SdcvClient:
+        return SdcvClient(timeout=3.0, data_dirs=[str(self.data_dir)])
+
+    def test_boundaries_b01_to_b11_syntax_and_literals(self):
+        client = self._client()
+        try:
+            # B01-B04, B07: rejected with unsupported_query_syntax, no session spawned.
+            for bad in ("*", "?", "a*b", "a?b", r"\*", r"\?", "/x", "|x"):
+                entries, warning = client.query(self.source_related, bad, candidates="all")
+                self.assertEqual(entries, [], msg=repr(bad))
+                self.assertEqual(warning, "unsupported_query_syntax", msg=repr(bad))
+            self.assertEqual(client._sessions, {})
+
+            # B05, B06, B08-B11: exact literal hits.
+            for word, expected_def in (
+                (r"a\b", "def-a-bs-b"),
+                ("a\\", "def-a-trailing-bs"),
+                ("x/y", "def-x-slash-y"),
+                ("x|y", "def-x-pipe-y"),
+                ("＊", "def-fullwidth-star"),
+                ("？", "def-fullwidth-qmark"),
+            ):
+                entries, warning = client.query(self.source, word, candidates="variants")
+                self.assertIsNone(warning, msg=repr(word))
+                self.assertEqual([e["word"] for e in entries], [word], msg=repr(word))
+                self.assertEqual(entries[0]["definition"].strip(), expected_def, msg=repr(word))
+        finally:
+            self.assertIsNone(client.close())
+
+    def test_boundaries_b12_to_b21_whitespace_controls_and_detector_isolation(self):
+        client = self._client()
+        try:
+            # B12-B16: whitespace folding hits space-separated headwords.
+            for raw, expected_word, expected_def in (
+                ("a\tb", "a b", "def-a-space-b"),
+                ("a\nb", "a b", "def-a-space-b"),
+                ("a\r\nb", "a b", "def-a-space-b"),
+                ("a\x0bb\x0cc", "a b c", "def-a-b-c"),
+                ("a\u0085b\u2028c\u2029d", "a b c d", "def-a-b-c-d"),
+            ):
+                entries, warning = client.query(self.source, raw, candidates="variants")
+                self.assertIsNone(warning, msg=repr(raw))
+                self.assertEqual([e["word"] for e in entries], [expected_word], msg=repr(raw))
+                self.assertEqual(entries[0]["definition"].strip(), expected_def, msg=repr(raw))
+
+            # B13 lookup() preserves raw query/title and keeps detect_data() multi-line rejection intact.
+            res_multi, _ = lookup("a\nb", config_path=self.config_path)
+            self.assertEqual(res_multi["query"], "a\nb")
+            self.assertEqual(res_multi["title"], "a\nb")
+            self.assertEqual(res_multi["available_modes"], ["all"])
+            self.assertIn("def-a-space-b", res_multi["body"])
+
+            res_date_multi, _ = lookup("2026-11-28\n2026-11-29", config_path=self.config_path)
+            self.assertEqual(res_date_multi["detections"], [])
+
+            # B17: empty after normalise.
+            for empty in ("", "   ", "\t\n\r\u2028\u2029"):
+                entries, warning = client.query(self.source, empty, candidates="variants")
+                self.assertEqual(entries, [])
+                self.assertEqual(warning, "empty_after_normalise")
+
+            # B18-B21: control characters.
+            for ctrl in ("\x00", "a\x00b", "\x04", "\x1b[A", "\x07", "\x7f", "\x80", "\x9f"):
+                entries, warning = client.query(self.source, ctrl, candidates="variants")
+                self.assertEqual(entries, [], msg=repr(ctrl))
+                self.assertEqual(warning, "control_character", msg=repr(ctrl))
+        finally:
+            self.assertIsNone(client.close())
+
+    def test_boundaries_b22_to_b26_length_unicode_homograph_and_candidate_skip(self):
+        client = self._client()
+        try:
+            # B22: byte limit enforcement and safe near-limit pass-through with COLUMNS=32768.
+            entries, warning = client.query(self.source, "a" * (MAX_SDCV_QUERY_BYTES + 1), candidates="variants")
+            self.assertEqual((entries, warning), ([], "query_too_long_for_backend"))
+            entries, warning = client.query(self.source, "漢" * 1366, candidates="variants")
+            self.assertEqual((entries, warning), ([], "query_too_long_for_backend"))
+
+            entries, warning = client.query(self.source, "a" * (MAX_SDCV_QUERY_BYTES - 1), candidates="variants")
+            self.assertEqual((entries, warning), ([], None))
+            entries, warning = client.query(self.source, "漢" * 1365, candidates="variants")
+            self.assertEqual((entries, warning), ([], None))
+
+            # B23-B25: combining marks and polytonic Greek preserved without NFKC.
+            for word, expected_def in (
+                ("e\u0301", "def-e-nfd"),
+                ("\u00e9", "def-e-nfc"),
+                ("\u1f04\u03bd\u03b8\u03c1\u03c9\u03c0\u03bf\u03c2", "def-anthropos-nfc"),
+                ("\u03b1\u0313\u0301\u03bd\u03b8\u03c1\u03c9\u03c0\u03bf\u03c2", "def-anthropos-nfd"),
+                ("\u1fbe", "def-prosgegrammeni"),
+            ):
+                entries, warning = client.query(self.source, word, candidates="variants")
+                self.assertIsNone(warning, msg=repr(word))
+                self.assertEqual([e["word"] for e in entries], [word], msg=repr(word))
+                self.assertEqual(entries[0]["definition"].strip(), expected_def, msg=repr(word))
+
+            # B26: homograph returns both entries; fuzzy candidates with unsafe headwords are silently skipped.
+            entries, warning = client.query(self.source, "dup", candidates="variants")
+            self.assertIsNone(warning)
+            self.assertEqual(sorted(e["definition"].strip() for e in entries), ["def-dup-one", "def-dup-two"])
+
+            entries, warning = client.query(self.source_related, "axb", candidates="all")
+            self.assertIsNone(warning)
+            returned_words = {e["word"] for e in entries}
+            self.assertIn("axb", returned_words)
+            self.assertNotIn("a*b", returned_words)
+            self.assertNotIn("a?b", returned_words)
+            skipped_words = {item["word"] for item in client.skipped_candidates}
+            self.assertTrue(skipped_words & {"a*b", "a?b", "/x", "|x"})
+        finally:
+            self.assertIsNone(client.close())
+
+    def test_same_session_interference_s1_to_s6(self):
+        # S1: Linux -> rejected syntax -> Linux (1 process)
+        c1 = self._client()
+        try:
+            e1, w1 = c1.query(self.source, "Linux", candidates="variants")
+            self.assertIsNone(w1)
+            self.assertEqual([e["word"] for e in e1], ["Linux"])
+            for bad in ("*", "?", "/x", "|x"):
+                self.assertEqual(c1.query(self.source, bad, candidates="variants"), ([], "unsupported_query_syntax"))
+            e2, w2 = c1.query(self.source, "Linux", candidates="variants")
+            self.assertIsNone(w2)
+            self.assertEqual([e["word"] for e in e2], ["Linux"])
+        finally:
+            self.assertIsNone(c1.close())
+        self.assertEqual(len(c1.session_log), 1)
+        self.assertEqual(c1.session_log[0]["session_starts"], 1)
+
+        # S2: Linux -> Ctrl-D (\x04) -> Linux (process does not exit)
+        c2 = self._client()
+        try:
+            c2.query(self.source, "Linux", candidates="variants")
+            self.assertEqual(c2.query(self.source, "\x04", candidates="variants"), ([], "control_character"))
+            e2, w2 = c2.query(self.source, "Linux", candidates="variants")
+            self.assertIsNone(w2)
+            self.assertEqual([e["word"] for e in e2], ["Linux"])
+        finally:
+            self.assertIsNone(c2.close())
+        self.assertEqual(c2.session_log[0]["session_starts"], 1)
+
+        # S3: Linux -> Up arrow (\x1b[A) -> run (no readline history replay)
+        c3 = self._client()
+        try:
+            c3.query(self.source, "Linux", candidates="variants")
+            self.assertEqual(c3.query(self.source, "\x1b[A", candidates="variants"), ([], "control_character"))
+            e2, w2 = c3.query(self.source, "run", candidates="variants")
+            self.assertIsNone(w2)
+            self.assertEqual([e["word"] for e in e2], ["run"])
+        finally:
+            self.assertIsNone(c3.close())
+        self.assertEqual(c3.session_log[0]["session_starts"], 1)
+
+        # S4: Linux -> multiline folded "a\nb" -> run (no frame desync)
+        c4 = self._client()
+        try:
+            c4.query(self.source, "Linux", candidates="variants")
+            em, wm = c4.query(self.source, "a\nb", candidates="variants")
+            self.assertIsNone(wm)
+            self.assertEqual([e["word"] for e in em], ["a b"])
+            e2, w2 = c4.query(self.source, "run", candidates="variants")
+            self.assertIsNone(w2)
+            self.assertEqual([e["word"] for e in e2], ["run"])
+        finally:
+            self.assertIsNone(c4.close())
+        self.assertEqual(c4.session_log[0]["session_starts"], 1)
+
+        # S5: Linux -> 4095B query (4096B fuzzy frame) -> rejected 4097B query -> run (no scroll corruption)
+        c5 = self._client()
+        try:
+            c5.query(self.source, "Linux", candidates="variants")
+            self.assertEqual(c5.query(self.source, "b" * (MAX_SDCV_QUERY_BYTES - 1), candidates="variants"), ([], None))
+            self.assertEqual(
+                c5.query(self.source, "b" * (MAX_SDCV_QUERY_BYTES + 1), candidates="variants"),
+                ([], "query_too_long_for_backend"),
+            )
+            e2, w2 = c5.query(self.source, "run", candidates="variants")
+            self.assertIsNone(w2)
+            self.assertEqual([e["word"] for e in e2], ["run"])
+        finally:
+            self.assertIsNone(c5.close())
+        self.assertEqual(c5.session_log[0]["session_starts"], 1)
+
+        # S6: Linux -> fuzzy with unsafe candidates skipped silently -> run (1 process, no warning)
+        c6 = self._client()
+        try:
+            c6.query(self.source_related, "Linux", candidates="variants")
+            ef, wf = c6.query(self.source_related, "axb", candidates="all")
+            self.assertIsNone(wf)
+            self.assertIn("axb", {e["word"] for e in ef})
+            self.assertTrue(c6.skipped_candidates)
+            e2, w2 = c6.query(self.source_related, "run", candidates="variants")
+            self.assertIsNone(w2)
+            self.assertEqual([e["word"] for e in e2], ["run"])
+        finally:
+            self.assertIsNone(c6.close())
+        self.assertEqual(c6.session_log[0]["session_starts"], 1)
+
 
 class SdcvSessionTests(unittest.TestCase):
     """One sdcv process answers several stdin frames (plan A batch session)."""
