@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -22,6 +25,8 @@ from dank_lookup_core import (  # noqa: E402
     MAX_INLINE_FULL_CHARS,
     SdcvClient,
     TRUNCATION_MARKER,
+    _fallback_segment,
+    _mode_score,
     _preview_limits,
     _segment,
     builtin_config,
@@ -178,6 +183,139 @@ class DetectionRoutingTests(unittest.TestCase):
         self.assertEqual(mixed_a, mixed_b)
         self.assertIn("mixed", mixed_a["classes"])
         self.assertEqual(candidate_modes(cfg, mixed_a), ["en", "el"])
+
+    def test_detect_features_handles_nfd_polytonic_greek_and_nfkc_ohm_sign(self):
+        nfc = detect_features("ἀλήθεια")
+        nfd = detect_features(unicodedata.normalize("NFD", "ἀλήθεια"))
+        self.assertEqual(nfd, nfc)
+        self.assertTrue(nfd["has_greek"])
+        self.assertEqual(nfd["scripts"], ["greek"])
+
+        ohm = detect_features("\u2126")
+        omega = detect_features("Ω")
+        self.assertEqual(ohm, omega)
+        self.assertTrue(ohm["has_greek"])
+        self.assertEqual(ohm["scripts"], ["greek"])
+        self.assertNotIn("unknown", ohm["classes"])
+
+    def test_fallback_segment_handles_greek_cyrillic_mixed_and_multiword_latin(self):
+        self.assertEqual(_fallback_segment("hello world"), ["hello", "world"])
+        self.assertEqual(_fallback_segment("μῆνιν ἄειδε θεά"), ["μῆνιν", "ἄειδε", "θεά"])
+        self.assertEqual(
+            _fallback_segment(unicodedata.normalize("NFD", "μῆνιν ἄειδε θεά")),
+            ["μῆνιν", "ἄειδε", "θεά"],
+        )
+        self.assertEqual(_fallback_segment("Война и мир"), ["Война", "и", "мир"])
+        self.assertEqual(_fallback_segment("λόγος logos"), ["λόγος", "logos"])
+        self.assertEqual(_fallback_segment("λόγοςlogos"), ["λόγος", "logos"])
+        self.assertEqual(_fallback_segment("\u2126 foo"), ["Ω", "foo"])
+
+    def test_mode_score_and_lookup_honor_custom_priority_boost_on_mixed_queries(self):
+        cfg = config_for_tests()
+        cfg["modes"]["el"] = {
+            "label": "Ελληνικά",
+            "enabled": True,
+            "default_for": ["greek"],
+            "priority_boost": ["greek"],
+            "sources": [{"name": "LSJ Greek", "when": "greek", "exact_only": True}],
+        }
+        cfg["modes"]["ru"] = {
+            "label": "Русский",
+            "enabled": True,
+            "default_for": ["cyrillic"],
+            "priority_boost": ["cyrillic"],
+            "sources": [{"name": "Ru-En Custom", "when": "cyrillic", "exact_only": True}],
+        }
+
+        greek_mixed = detect_features("λόγος logos")
+        self.assertEqual(_mode_score("en", cfg["modes"]["en"], greek_mixed), 20)
+        self.assertEqual(_mode_score("el", cfg["modes"]["el"], greek_mixed), 120)
+        self.assertEqual(_mode_score("ru", cfg["modes"]["ru"], greek_mixed), 0)
+
+        cyrillic_mixed = detect_features("Война war")
+        self.assertEqual(_mode_score("en", cfg["modes"]["en"], cyrillic_mixed), 20)
+        self.assertEqual(_mode_score("ru", cfg["modes"]["ru"], cyrillic_mixed), 120)
+        self.assertEqual(_mode_score("el", cfg["modes"]["el"], cyrillic_mixed), 0)
+
+        # Existing built-in default boosts remain intact.
+        self.assertEqual(_mode_score("ja", {"default_for": ["han", "kana"]}, detect_features("猫かな")), 120)
+        self.assertEqual(_mode_score("yue", {"default_for": ["han"]}, detect_features("唔好")), 120)
+
+        greek_query = "λόγος logos"
+        greek_client = FakeClient(
+            installed={"EnDict", "LSJ Greek"},
+            responses={
+                ("EnDict", greek_query): [{"dict": "EnDict", "word": greek_query, "definition": "en exact"}],
+                ("LSJ Greek", greek_query): [{"dict": "LSJ Greek", "word": greek_query, "definition": "el exact"}],
+            },
+        )
+        greek_result, _ = self._lookup_with(cfg, greek_client, greek_query)
+        self.assertEqual(greek_result["default_mode"], "el")
+        self.assertEqual(greek_result["available_modes"], ["en", "el"])
+
+        cyrillic_query = "Война war"
+        cyrillic_client = FakeClient(
+            installed={"EnDict", "Ru-En Custom"},
+            responses={
+                ("EnDict", cyrillic_query): [{"dict": "EnDict", "word": cyrillic_query, "definition": "en exact"}],
+                ("Ru-En Custom", cyrillic_query): [
+                    {"dict": "Ru-En Custom", "word": cyrillic_query, "definition": "ru exact"}
+                ],
+            },
+        )
+        cyrillic_result, _ = self._lookup_with(cfg, cyrillic_client, cyrillic_query)
+        self.assertEqual(cyrillic_result["default_mode"], "ru")
+        self.assertEqual(cyrillic_result["available_modes"], ["en", "ru"])
+
+    def test_language_packs_accepts_custom_modes_beyond_core_subset(self):
+        script_path = ROOT / "language-packs" / "dank-lookup-language-packs"
+        loader = importlib.machinery.SourceFileLoader("dank_lookup_language_packs", str(script_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        manifest = json.loads((ROOT / "language-packs" / "manifest.json").read_text(encoding="utf-8"))
+        manifest["modes"]["grc"] = {"label": "Ancient Greek", "dictionary_ids": ["lsj"]}
+        manifest["modes"]["ru"] = {"label": "Русский", "dictionary_ids": ["ru-en"]}
+        manifest["dictionaries"].extend(
+            [
+                {
+                    "id": "lsj",
+                    "dictionary_name": "LSJ Greek",
+                    "modes": ["grc"],
+                    "redistribution": "unverified",
+                    "payload_included": False,
+                },
+                {
+                    "id": "ru-en",
+                    "dictionary_name": "Ru-En Custom",
+                    "modes": ["ru"],
+                    "redistribution": "unverified",
+                    "payload_included": False,
+                },
+            ]
+        )
+        module.validate_manifest(manifest)
+
+        missing_core = json.loads(json.dumps(manifest))
+        del missing_core["modes"]["yue"]
+        with self.assertRaises(ValueError):
+            module.validate_manifest(missing_core)
+
+        undeclared_dict_mode = json.loads(json.dumps(manifest))
+        undeclared_dict_mode["dictionaries"][-1]["modes"] = ["lat"]
+        with self.assertRaises(ValueError):
+            module.validate_manifest(undeclared_dict_mode)
+
+        with tempfile.TemporaryDirectory() as directory:
+            source_cfg = pathlib.Path(directory) / "default-config.json"
+            dest_cfg = pathlib.Path(directory) / "config.json"
+            cfg = builtin_config()
+            cfg["modes"]["grc"] = {"label": "Ancient Greek", "enabled": True, "default_for": ["greek"], "sources": []}
+            source_cfg.write_text(json.dumps(cfg), encoding="utf-8")
+            self.assertTrue(module.install_config(source_cfg, dest_cfg))
+            self.assertIn("grc", json.loads(dest_cfg.read_text(encoding="utf-8"))["modes"])
 
     def test_kana_boosts_ja_without_hiding_other_exact_modes(self):
         query = "猫かな"

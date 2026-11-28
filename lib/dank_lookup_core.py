@@ -912,7 +912,7 @@ def resolve_definition_format(
 def detect_features(text: str) -> dict[str, Any]:
     """Detect script features without depending on character order."""
 
-    value = str(text)
+    value = unicodedata.normalize("NFKC", str(text))
     has_han = any(
         "\u3400" <= ch <= "\u4dbf"
         or "\u4e00" <= ch <= "\u9fff"
@@ -1698,18 +1698,22 @@ def _mode_score(mode_key: str, mode: Mapping[str, Any], features: Mapping[str, A
     classes = {str(item) for item in features.get("classes", [])}
     defaults = {"han" if item == "cjk" else str(item) for item in mode.get("default_for", [])}
     score = 20 if defaults.intersection(classes) else 0
-    boosts = mode.get("priority_boost", [])
-    if isinstance(boosts, str):
-        boosts = [boosts]
-    if not boosts:
+    raw_boosts = mode.get("priority_boost", [])
+    if isinstance(raw_boosts, str):
+        boost_list = [raw_boosts]
+    elif isinstance(raw_boosts, (list, tuple, set)):
+        boost_list = list(raw_boosts)
+    else:
+        boost_list = []
+    if not boost_list:
         if mode_key == "ja":
-            boosts = ["kana"]
+            boost_list = ["kana"]
         elif mode_key == "yue":
-            boosts = ["cantonese_marker"]
-    if "kana" in boosts and features.get("has_kana"):
-        score += 100
-    if "cantonese_marker" in boosts and features.get("has_cantonese_marker"):
-        score += 100
+            boost_list = ["cantonese_marker"]
+    boosts = {"han" if str(item) == "cjk" else str(item) for item in boost_list if str(item)}
+    for boost in boosts:
+        if boost in classes or bool(features.get(f"has_{boost}")):
+            score += 100
     return score
 
 
@@ -1892,17 +1896,38 @@ def _fallback_segment(query: str) -> list[str]:
             return "kana"
         if feature["has_latin"]:
             return "latin"
+        if feature["has_greek"]:
+            return "greek"
+        if feature["has_cyrillic"]:
+            return "cyrillic"
         return "separator"
 
     runs: list[tuple[str, str]] = []
-    for character in query:
+    active_kind: str | None = None
+    active_chars: list[str] = []
+
+    def flush() -> None:
+        nonlocal active_kind
+        if active_kind is not None and active_chars:
+            runs.append((active_kind, "".join(active_chars)))
+            active_chars.clear()
+        active_kind = None
+
+    for character in unicodedata.normalize("NFKC", str(query)):
+        if active_kind is not None and unicodedata.category(character).startswith("M"):
+            active_chars.append(character)
+            continue
         current_kind = kind(character)
         if current_kind == "separator":
+            flush()
             continue
-        if runs and runs[-1][0] == current_kind:
-            runs[-1] = (current_kind, runs[-1][1] + character)
+        if active_kind == current_kind:
+            active_chars.append(character)
         else:
-            runs.append((current_kind, character))
+            flush()
+            active_kind = current_kind
+            active_chars.append(character)
+    flush()
     if len(runs) > 1:
         tokens = [text for _kind, text in runs if text]
     elif runs:
