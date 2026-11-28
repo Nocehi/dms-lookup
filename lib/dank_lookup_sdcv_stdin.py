@@ -32,6 +32,8 @@ CHOICE_PROMPT = b"Your choice[-1 to abort]: "
 # (\t \x09, \n \x0a, \v \x0b, \f \x0c, \r \x0d, NEL \x85).
 _DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f]")
 _FOLD_WHITESPACE_RE = re.compile(r"[ \t\n\r\x0b\x0c\u0085\u2028\u2029]+")
+# Any control character or line/paragraph break forbidden in a raw session frame.
+_SESSION_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 class SdcvProtocolError(RuntimeError):
@@ -683,6 +685,12 @@ class SdcvSession:
         prompt is aborted with ``-1`` and ``choice_aborted`` is set so the
         caller can re-query each index.
         """
+        if not isinstance(query, str) or not query:
+            raise ValueError("sdcv_frame_empty")
+        if _SESSION_FORBIDDEN_RE.search(query):
+            raise ValueError("sdcv_frame_contains_control_or_newline")
+        if query.startswith("|"):
+            raise ValueError("sdcv_frame_leading_pipe")
         frame_cap_bytes = max(1, int(stdout_cap_bytes))
         started_ns = time.monotonic_ns()
         deadline = time.monotonic() + max(0.01, timeout_seconds)

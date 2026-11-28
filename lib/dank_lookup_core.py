@@ -32,7 +32,10 @@ from dank_lookup_sdcv_stdin import (
     STDERR_CAP_BYTES,
     SdcvProtocolError,
     SdcvSession,
+    build_fuzzy_frame,
+    normalise_sdcv_query,
     parse_frame,
+    plan_exact_frame,
     protocol_argv,
 )
 
@@ -49,6 +52,14 @@ CANDIDATES_ALL = "all"
 CANDIDATES_VARIANTS = "variants"
 CANDIDATES_FALLBACK = "fallback"
 INCOMPLETE_SOURCE_WARNINGS = frozenset({"lookup_budget_exhausted", "sdcv_source_timeout"})
+QUERY_REJECTION_WARNINGS = frozenset(
+    {
+        "unsupported_query_syntax",
+        "control_character",
+        "empty_after_normalise",
+        "query_too_long_for_backend",
+    }
+)
 # Four UTF-8 bytes per Unicode scalar keeps every inline body within the CLI's
 # 8 MiB open-text stdin limit. Larger complete bodies must use open-ref.
 MAX_INLINE_FULL_CHARS = 2 * 1024 * 1024
@@ -1132,6 +1143,7 @@ class SdcvClient:
         self.session_scope = session_scope
         self._sessions: dict[tuple[str, str | None, bool], Any] = {}
         self.session_log: list[dict[str, Any]] = []
+        self.skipped_candidates: list[dict[str, str]] = []
         self.cancel_event = cancel_event
         self.stdout_cap_bytes = max(1024, int(stdout_cap_bytes))
         self.stderr_cap_bytes = max(1024, int(stderr_cap_bytes))
@@ -1141,6 +1153,8 @@ class SdcvClient:
                 "SDCV_HISTFILE": "/dev/null",
                 "SDCV_HISTSIZE": "0",
                 "LC_ALL": "C.UTF-8",
+                "TERM": "dumb",
+                "COLUMNS": "32768",
             }
         )
         if isinstance(data_dirs, str):
@@ -1292,8 +1306,11 @@ class SdcvClient:
         prompt; the aborted first run yields the option list, and each index
         is then fetched with its own exact run.
         """
+        exact_frame, syntax_warning = plan_exact_frame(query)
+        if syntax_warning is not None or exact_frame is None:
+            return None, syntax_warning, 0
         result, warning, used = self._stdin_query(
-            query=query,
+            query=exact_frame,
             dictionary=dictionary,
             data_dir=data_dir,
             exact=True,
@@ -1309,7 +1326,7 @@ class SdcvClient:
                 warning = warning or "sdcv_stdout_cap"
                 break
             selected, selected_warning, selected_used = self._stdin_query(
-                query=query,
+                query=exact_frame,
                 dictionary=dictionary,
                 data_dir=data_dir,
                 exact=True,
@@ -1420,12 +1437,15 @@ class SdcvClient:
             stdout_cap_bytes=remaining_cap,
         )
         remaining_cap = max(0, remaining_cap - used)
-        if warning in {
-            "lookup_budget_exhausted",
-            "lookup_cancelled",
-            "sdcv_stdout_cap",
-            "sdcv_stderr_cap",
-        }:
+        if warning in (
+            {
+                "lookup_budget_exhausted",
+                "lookup_cancelled",
+                "sdcv_stdout_cap",
+                "sdcv_stderr_cap",
+            }
+            | QUERY_REJECTION_WARNINGS
+        ):
             return [], warning
         entries = list(exact_result["entries"]) if exact_result is not None else []
         warnings = [warning] if warning else []
@@ -1433,7 +1453,11 @@ class SdcvClient:
         if candidates == CANDIDATES_FALLBACK:
             candidates = CANDIDATES_VARIANTS if entries else CANDIDATES_ALL
         variants_only = candidates == CANDIDATES_VARIANTS
-        have_identical = any(str(entry.get("word", "")) == query for entry in entries)
+        normalised_query, _ = normalise_sdcv_query(query)
+        have_identical = any(
+            str(entry.get("word", "")) in {query, normalised_query}
+            for entry in entries
+        )
 
         # Exact search is case-sensitive in sdcv. The explicit fuzzy protocol
         # supplies a bounded candidate list; definitions are then fetched by
@@ -1441,17 +1465,22 @@ class SdcvClient:
         # Whether a non-exact headword is accepted is a lookup policy choice;
         # `candidates` only avoids fetching entries that policy will discard.
         if not self.budget_exhausted and not (variants_only and not _has_term_variants(query)):
-            fuzzy_result, fuzzy_warning, used = self._stdin_query(
-                query="/" + query,
-                dictionary=dictionary,
-                data_dir=data_dir,
-                exact=False,
-                choice=0,
-                stdout_cap_bytes=remaining_cap,
-            )
-            remaining_cap = max(0, remaining_cap - used)
-            if fuzzy_warning:
-                warnings.append(fuzzy_warning)
+            fuzzy_frame, fuzzy_plan_warning = build_fuzzy_frame(query)
+            if fuzzy_plan_warning is not None or fuzzy_frame is None:
+                warnings.append(fuzzy_plan_warning)
+                fuzzy_result = None
+            else:
+                fuzzy_result, fuzzy_warning, used = self._stdin_query(
+                    query=fuzzy_frame,
+                    dictionary=dictionary,
+                    data_dir=data_dir,
+                    exact=False,
+                    choice=0,
+                    stdout_cap_bytes=remaining_cap,
+                )
+                remaining_cap = max(0, remaining_cap - used)
+                if fuzzy_warning:
+                    warnings.append(fuzzy_warning)
             if fuzzy_result is not None:
                 for option in fuzzy_result["options"][:16]:
                     if remaining_cap <= 0 or self.budget_exhausted:
@@ -1462,11 +1491,21 @@ class SdcvClient:
                     if option_dictionary != dictionary or not option_word:
                         continue
                     if variants_only and (
-                        (option_word == query and have_identical)
+                        (option_word in {query, normalised_query} and have_identical)
                         or _normalised_term(option_word) != _normalised_term(query)
                     ):
                         # The exact search already returned the identical
                         # headword; other non-variants would be discarded.
+                        continue
+                    candidate_frame, candidate_plan_warning = plan_exact_frame(option_word)
+                    if candidate_plan_warning is not None or candidate_frame is None:
+                        self.skipped_candidates.append(
+                            {
+                                "dictionary": option_dictionary,
+                                "word": option_word,
+                                "reason": candidate_plan_warning or "unsupported_query_syntax",
+                            }
+                        )
                         continue
                     candidate, candidate_warning, used = self._exact_query(
                         query=option_word,
@@ -1499,8 +1538,11 @@ class SdcvClient:
         return deduplicated, next((item for item in warnings if item), None)
 
 
+_TERM_WHITESPACE_RE = re.compile(r"[ \t\n\r\x0b\x0c\u0085\u2028\u2029]+")
+
+
 def _normalised_term(value: str) -> str:
-    return unicodedata.normalize("NFKC", str(value)).strip().casefold()
+    return _TERM_WHITESPACE_RE.sub(" ", unicodedata.normalize("NFKC", str(value))).strip().casefold()
 
 
 def _has_term_variants(query: str) -> bool:
