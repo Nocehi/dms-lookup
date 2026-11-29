@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from dank_lookup_core import (  # noqa: E402
+    INCOMPLETE_SOURCE_WARNINGS,
     MAX_INLINE_FULL_CHARS,
     SdcvClient,
     TRUNCATION_MARKER,
@@ -62,12 +63,18 @@ def write_shell(path: pathlib.Path, body: str) -> pathlib.Path:
 
 
 class FakeClient:
+    backend_id = "sdcv"
+    incomplete_warnings = INCOMPLETE_SOURCE_WARNINGS
     available = True
 
     def __init__(self, installed=(), responses=None):
         self.installed = set(installed)
         self.responses = responses or {}
         self.backend_ns = 1_000_000
+        self.clock_ns = time.monotonic_ns
+        self.deadline_ns = None
+        self.cancel_event = None
+        self.budget_exhausted = False
         self.calls = []
         self.candidate_policies = []
 
@@ -79,14 +86,15 @@ class FakeClient:
         self.candidate_policies.append((source["name"], candidates))
         return list(self.responses.get((source["name"], query), [])), None
 
+    def close(self):
+        return None
+
 
 class MissingClient(FakeClient):
     available = False
 
 
 class TokenBudgetClient(FakeClient):
-    budget_exhausted = False
-
     def query(self, source, query, *, candidates="all"):
         self.calls.append((source["name"], query))
         if len(query) < 3:

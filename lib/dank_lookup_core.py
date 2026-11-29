@@ -25,6 +25,7 @@ import unicodedata
 import uuid
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from dank_lookup_backend import BackendRouter, DictionaryBackend, make_backend
 from dank_lookup_detectors import detect as detect_data
 from dank_lookup_sdcv_stdin import (
     DEFAULT_STDOUT_CAP_BYTES,
@@ -1101,6 +1102,9 @@ class _OneShotSession:
 
 
 class SdcvClient:
+    backend_id: str = "sdcv"
+    incomplete_warnings: frozenset[str] = INCOMPLETE_SOURCE_WARNINGS
+
     def __init__(
         self,
         executable: str | None = None,
@@ -1248,6 +1252,8 @@ class SdcvClient:
         choice: int | None,
         stdout_cap_bytes: int,
     ) -> tuple[dict[str, Any] | None, str | None, int]:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return None, "lookup_cancelled", 0
         timeout = self._protocol_timeout()
         if timeout is None:
             return None, "lookup_budget_exhausted", 0
@@ -1776,7 +1782,7 @@ def _preview_limits(config: Mapping[str, Any]) -> tuple[int, int, int]:
 def _lookup_modes(
     query: str,
     config: Mapping[str, Any],
-    client: SdcvClient,
+    client: DictionaryBackend,
     features: Mapping[str, Any],
     *,
     retain_entry_vault: bool = False,
@@ -1833,7 +1839,7 @@ def _lookup_modes(
         exact_entries: list[dict[str, Any]] = []
         related_entries: list[dict[str, Any]] = []
         for source in eligible_installed_sources:
-            if getattr(client, "budget_exhausted", False):
+            if client.budget_exhausted:
                 warnings.add("lookup_budget_exhausted")
                 mode_status[mode_key]["incomplete"] = True
                 break
@@ -1849,18 +1855,18 @@ def _lookup_modes(
             entries, warning = client.query(source, query, candidates=candidate_policy)
             if warning:
                 warnings.add(warning)
-                if warning in INCOMPLETE_SOURCE_WARNINGS:
+                if warning in client.incomplete_warnings:
                     mode_status[mode_key]["incomplete"] = True
             # v1 sources only showed sdcv's fuzzy matches when the headword
             # itself had no entry in that dictionary.
             fuzzy_fallback_only = bool(source.get(V1_FUZZY_FALLBACK_KEY)) and any(
-                is_exact(entry, query) for entry in entries
+                entry.get("exact_match") is True or is_exact(entry, query) for entry in entries
             )
             for entry in entries:
                 item = dict(entry)
                 item.setdefault("dict", name)
                 item["_definition_format"] = definition_format
-                if is_exact(item, query):
+                if item.get("exact_match") is True or is_exact(item, query):
                     exact_entries.append(item)
                 elif not exact_only and not fuzzy_fallback_only:
                     related_entries.append(item)
@@ -2135,14 +2141,14 @@ def lookup(
     config_path: str | os.PathLike[str] | None = None,
     request_id: str | None = None,
     sequence: int | None = None,
-    client: SdcvClient | None = None,
+    client: DictionaryBackend | None = None,
     cancel_event: threading.Event | None = None,
     retain_entry_vault: bool = False,
     retain_full_blobs: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one explicit local lookup and return (public result, private vault)."""
 
-    clock_ns = getattr(client, "clock_ns", time.monotonic_ns)
+    clock_ns = client.clock_ns if client is not None else time.monotonic_ns
     started_ns = clock_ns()
     request_id = str(request_id or uuid.uuid4())
     sequence = int(sequence if sequence is not None else started_ns)
@@ -2158,21 +2164,20 @@ def lookup(
     except (TypeError, ValueError):
         source_timeout = 1.5
         lookup_timeout_ms = 3000
-    client = client or SdcvClient(
-        timeout=source_timeout,
-        data_dirs=config.get("stardict_data_dir"),
+    client = client or make_backend(
+        config,
         cancel_event=cancel_event,
+        source_timeout=source_timeout,
     )
-    if cancel_event is not None and hasattr(client, "cancel_event"):
+    if cancel_event is not None:
         client.cancel_event = cancel_event
-    clock_ns = getattr(client, "clock_ns", time.monotonic_ns)
-    if hasattr(client, "deadline_ns"):
-        client.deadline_ns = started_ns + lookup_timeout_ms * 1_000_000
+    clock_ns = client.clock_ns
+    client.deadline_ns = started_ns + lookup_timeout_ms * 1_000_000
     backend_started_ns = client.backend_ns
 
     base: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "backend": "sdcv" if client.available else "unavailable",
+        "backend": client.backend_id,
         "query": query,
         "request_id": request_id,
         "sequence": sequence,
@@ -2226,7 +2231,21 @@ def lookup(
         base["error"] = {"code": "empty_query", "message": "No text was provided"}
     elif not client.available:
         base.update(empty_modes)
-        base["error"] = {"code": "sdcv_missing", "message": "Install sdcv to use local StarDict dictionaries"}
+        base["backend"] = "unavailable"
+        if isinstance(client, BackendRouter):
+            only_sdcv = client.configured_backends == frozenset({"sdcv"})
+        else:
+            only_sdcv = client.backend_id == "sdcv"
+        if only_sdcv:
+            base["error"] = {
+                "code": "sdcv_missing",
+                "message": "Install sdcv to use local StarDict dictionaries",
+            }
+        else:
+            base["error"] = {
+                "code": "backend_missing",
+                "message": "No configured local dictionary backend is available",
+            }
     else:
         try:
             base, vault = _lookup_with_backend(
@@ -2239,15 +2258,17 @@ def lookup(
                 retain_entry_vault=retain_entry_vault,
                 retain_full_blobs=retain_full_blobs,
             )
+            base["backend"] = client.backend_id
         finally:
             # Session-scoped backends keep one sdcv process per source alive
             # across every token of this lookup; end them here so no process
             # outlives the request, and surface a bad exit as a warning.
-            close = getattr(client, "close", None)
-            close_warning = close() if callable(close) else None
+            close_warning = client.close()
         if close_warning:
             base["warnings"] = sorted(set(base.get("warnings", [])) | {close_warning})
 
+    if isinstance(client, BackendRouter) and client.pending_warnings:
+        base["warnings"] = sorted(set(base.get("warnings", [])) | client.pending_warnings)
     if detector_warning:
         base["warnings"] = sorted(set(base.get("warnings", [])) | {detector_warning})
     default_mode = base.get("default_mode")
@@ -2268,7 +2289,7 @@ def _lookup_with_backend(
     base: dict[str, Any],
     query: str,
     config: Mapping[str, Any],
-    client: Any,
+    client: DictionaryBackend,
     features: Mapping[str, Any],
     *,
     clock_ns: Callable[[], int],
@@ -2286,15 +2307,14 @@ def _lookup_with_backend(
     )
     base.update(mode_data)
     if not mode_data["available_modes"]:
-        deadline_ns = getattr(client, "deadline_ns", None)
+        deadline_ns = client.deadline_ns
         remaining_seconds = (
             (deadline_ns - clock_ns()) / 1_000_000_000
             if deadline_ns is not None
             else 2.0
         )
-        if getattr(client, "budget_exhausted", False) or remaining_seconds <= 0:
-            if hasattr(client, "budget_exhausted"):
-                client.budget_exhausted = True
+        if client.budget_exhausted or remaining_seconds <= 0:
+            client.budget_exhausted = True
             tokens, segmentation_engine, segmentation_warning = [], None, None
         else:
             tokens, segmentation_engine, segmentation_warning = _segment(
@@ -2302,7 +2322,7 @@ def _lookup_with_backend(
                 features,
                 config,
                 timeout_seconds=remaining_seconds,
-                cancel_event=getattr(client, "cancel_event", None),
+                cancel_event=client.cancel_event,
             )
         if len(tokens) > 1:
             results_by_token: dict[str, Any] = {}
