@@ -20,7 +20,7 @@ Every press logs move_mm (travel before force). A press that follows a deep
 press within 1 s with < 2 mm cursor travel in between and is not itself deep
 is logged with retry=1 gap_ms= idle_mm= (misfire-retry proxy, bus design 6.1).
 """
-import argparse, glob, os, shutil, struct, subprocess, sys, time
+import argparse, glob, os, shutil, signal, struct, subprocess, sys, time
 import evdev
 from evdev import ecodes as E
 
@@ -252,6 +252,9 @@ def main():
     args = ap.parse_args()
     if not args.dry_run and not args.cmd:
         sys.exit("dank-lookup-selection not found; pass --cmd PATH or use --dry-run")
+    # Reap fire-and-forget lookup children automatically so the daemon never
+    # accumulates zombies across long sessions.
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     log(f"force>={args.force} hold={args.hold}ms max-move={args.max_move}mm cooldown={args.cooldown}ms "
         f"{'DRY RUN' if args.dry_run else 'cmd=' + args.cmd}")
     while True:

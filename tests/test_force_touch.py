@@ -144,6 +144,15 @@ class WatcherRuleTest(unittest.TestCase):
         self.args.dry_run = True
         self.assertEqual(self.fire_count(press([200] * 12)), 0)
 
+    def test_main_ignores_sigchld_to_prevent_zombies(self):
+        with mock.patch.object(sys, "argv", ["dank-force-press-watch", "--dry-run"]), \
+                mock.patch.object(self.mod.signal, "signal") as sig, \
+                mock.patch.object(self.mod, "log"), \
+                mock.patch.object(self.mod, "find_device", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.mod.main()
+        sig.assert_called_once_with(self.mod.signal.SIGCHLD, self.mod.signal.SIG_IGN)
+
 
 class HapticDiscoveryTest(unittest.TestCase):
     """Actuator lookup over a fake /sys/class/hidraw (USB and Bluetooth)."""

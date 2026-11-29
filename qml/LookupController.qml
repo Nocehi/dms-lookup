@@ -535,11 +535,7 @@ Item {
     }
 
     function applyMode(mode) {
-        if (availableModes.indexOf(mode) < 0 || !resultsByMode[mode])
-            return false
-        if (mode === detectMode)
-            return applyLocalMode(mode)
-        return startFollowupLookup("mode_change", selectionSource, mode) !== ""
+        return applyLocalMode(mode)
     }
 
     function setRelated(enabled) {

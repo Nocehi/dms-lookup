@@ -234,6 +234,24 @@ def _backend_handler(default_config: str | None):
         )
         if cancel_event.is_set():
             return {"request_id": request_id, "sequence": sequence, "status": "cancelled"}
+        # lookup() always evaluates all candidate modes so the frontend can
+        # switch modes locally from results_by_mode. When an explicit mode is
+        # requested in the envelope (e.g. relookup/source_change), honour it
+        # for top-level default selection without filtering results_by_mode.
+        raw_mode = envelope.get("mode")
+        requested_mode = raw_mode.strip() if isinstance(raw_mode, str) else ""
+        results_by_mode = result.get("results_by_mode")
+        if (
+            requested_mode
+            and isinstance(results_by_mode, dict)
+            and requested_mode in results_by_mode
+        ):
+            selected = results_by_mode[requested_mode]
+            if isinstance(selected, dict):
+                result["default_mode"] = requested_mode
+                result["subtitle"] = selected.get("subtitle", "")
+                result["body"] = selected.get("body", "")
+                result["truncated"] = bool(selected.get("truncated", False))
         result["transport"] = {
             "action": envelope["action"],
             "source": envelope.get("source"),

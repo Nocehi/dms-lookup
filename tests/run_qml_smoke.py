@@ -673,7 +673,13 @@ def run_smoke(timeout: float) -> None:
 
             transport_capture.unlink(missing_ok=True)
             mode_request_id = frontend.call("changeMode", "han")
-            require(mode_request_id != "unavailable", "mode change was not transported")
+            require(mode_request_id != "unavailable", "local mode change failed")
+            require(not transport_capture.exists(),
+                    "mode change unexpectedly triggered a backend transport round-trip")
+            mode_snapshot = parse_object(frontend.action("snapshot"), "post-mode snapshot")
+            require(mode_snapshot.get("phase") == "ready"
+                    and mode_snapshot.get("mode") == "han",
+                    f"local mode change did not activate han: {mode_snapshot}")
 
             def mode_transport() -> dict[str, Any] | None:
                 if not transport_capture.exists():
@@ -681,19 +687,6 @@ def run_smoke(timeout: float) -> None:
                 return json.loads(
                     transport_capture.with_suffix(".json.stdin").read_text(encoding="utf-8")
                 )
-
-            mode_envelope = wait_for("mode change transport", timeout, mode_transport)
-            require(mode_envelope.get("action") == "mode_change"
-                    and mode_envelope.get("mode") == "han",
-                    f"mode change envelope is wrong: {mode_envelope}")
-            require(mode_envelope.get("query") == private_query,
-                    "mode change did not reuse the in-memory query")
-            wait_for(
-                "mode change completion",
-                timeout,
-                lambda: frontend.status()
-                if frontend.status().get("phase") == "ready" else None,
-            )
 
             transport_capture.unlink(missing_ok=True)
             source_request_id = frontend.call("changeSource", "clipboard")

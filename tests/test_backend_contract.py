@@ -459,6 +459,56 @@ class ExactMatchAndRouterTests(unittest.TestCase):
         router_fallback = BackendRouter({"version": 2, "modes": {}}, factories={})
         self.assertEqual(router_fallback.resolve({"name": "Plain"}), "sdcv")
 
+    def test_router_resolve_mode_backend_with_shallow_copy_source(self):
+        source_inherit_mode = {
+            "name": "LSJ",
+            "when": ["greek", "latin"],
+            "exact_only": True,
+            "dict_name": "lsj",
+        }
+        shared_a = {"name": "Shared", "data_dir": "/dic/a"}
+        shared_b = {"name": "Shared", "data_dir": "/dic/b"}
+        config = {
+            "version": 2,
+            "default_backend": "sdcv",
+            "modes": {
+                "grc": {
+                    "enabled": True,
+                    "backend": "sqlite",
+                    "sources": [source_inherit_mode, shared_a],
+                },
+                "alt": {
+                    "enabled": True,
+                    "backend": "other",
+                    "sources": [shared_b],
+                },
+            },
+        }
+        sqlite_stub = StubBackend(
+            backend_id="sqlite",
+            installed={"LSJ": True, "Shared": True},
+            entries={
+                ("LSJ", "λόγος"): [{"dict": "LSJ", "word": "λόγος", "definition": "word"}]
+            },
+        )
+        other_stub = StubBackend(backend_id="other", installed={"Shared": True})
+        router = BackendRouter(
+            config,
+            factories={"sqlite": lambda: sqlite_stub, "other": lambda: other_stub},
+        )
+        copied = dict(source_inherit_mode)
+        self.assertIsNot(copied, source_inherit_mode)
+        self.assertEqual(router.resolve(copied), "sqlite")
+        self.assertTrue(router.source_installed(copied))
+        entries, warning = router.query(copied, "λόγος", candidates=CANDIDATES_VARIANTS)
+        self.assertIsNone(warning)
+        self.assertEqual([item["word"] for item in entries], ["λόγος"])
+        self.assertEqual(len(sqlite_stub.calls), 1)
+        # Disambiguates sources with the same name but distinct config fields.
+        self.assertEqual(router.resolve(dict(shared_a)), "sqlite")
+        self.assertEqual(router.resolve(dict(shared_b)), "other")
+        self.assertEqual(router.resolve({"name": "Shared"}), "sdcv")
+
     def test_router_lazy_creation_for_pure_sdcv_config(self):
         created: list[str] = []
 

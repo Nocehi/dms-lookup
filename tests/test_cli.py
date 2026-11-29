@@ -736,6 +736,74 @@ class CliTests(unittest.TestCase):
             if service.stderr is not None:
                 service.stderr.close()
 
+    def test_backend_request_honours_explicit_mode_without_filtering_results_by_mode(self):
+        config_path = self.root / "multi-mode.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "modes": {
+                        "en": {
+                            "label": "English",
+                            "enabled": True,
+                            "default_for": ["latin"],
+                            "sources": [{"name": "FixtureDict", "when": "latin", "exact_only": True}],
+                        },
+                        "alt": {
+                            "label": "Alternate",
+                            "enabled": True,
+                            "default_for": [],
+                            "sources": [{"name": "FixtureDict", "when": "latin", "exact_only": True}],
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        environment = self.env()
+        environment["DANK_LOOKUP_BACKEND_IDLE_TIMEOUT"] = "0.1"
+        envelope = {
+            "action": "relookup",
+            "request_id": str(uuid.uuid4()),
+            "sequence": 95,
+            "source": "clipboard",
+            "mode": "alt",
+            "config": str(config_path),
+            "query": "word",
+        }
+        result = self.run_cli(
+            "backend-request",
+            "--timeout",
+            "2.0",
+            env=environment,
+            input_bytes=json.dumps(envelope).encode("utf-8"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        response = json.loads(result.stdout)
+        self.assertEqual(response["default_mode"], "alt")
+        self.assertEqual(set(response["results_by_mode"].keys()), {"en", "alt"})
+        self.assertEqual(response["body"], response["results_by_mode"]["alt"]["body"])
+        self.assertEqual(response["transport"]["mode"], "alt")
+
+        # Unknown mode falls back to core-ranked default_mode without dropping modes.
+        envelope_unknown = dict(
+            envelope,
+            request_id=str(uuid.uuid4()),
+            sequence=96,
+            mode="nonexistent",
+        )
+        result_unknown = self.run_cli(
+            "backend-request",
+            "--timeout",
+            "2.0",
+            env=environment,
+            input_bytes=json.dumps(envelope_unknown).encode("utf-8"),
+        )
+        self.assertEqual(result_unknown.returncode, 0, result_unknown.stderr.decode())
+        response_unknown = json.loads(result_unknown.stdout)
+        self.assertEqual(response_unknown["default_mode"], "en")
+        self.assertEqual(set(response_unknown["results_by_mode"].keys()), {"en", "alt"})
+
 
 if __name__ == "__main__":
     unittest.main()

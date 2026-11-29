@@ -64,6 +64,27 @@ def _non_empty_str(value: Any) -> str | None:
     return None
 
 
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return tuple(sorted((str(k), _freeze_value(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_value(item) for item in value)
+    if isinstance(value, bool):
+        return (bool, value)
+    try:
+        hash(value)
+    except TypeError:
+        return repr(value)
+    return value
+
+
+def _source_key(source: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """Return a stable hashable key for a source config mapping."""
+    return tuple(sorted((str(k), _freeze_value(v)) for k, v in source.items()))
+
+
 class BackendRouter:
     """Per-source lazy router implementing :class:`DictionaryBackend`.
 
@@ -91,7 +112,9 @@ class BackendRouter:
         self._budget_exhausted = False
         self._default_backend = _non_empty_str(config.get("default_backend")) or "sdcv"
 
-        self._mode_backend_by_source_id: dict[int, str] = {}
+        self._mode_backend_by_source_key: dict[tuple[tuple[str, Any], ...], str] = {}
+        self._mode_backend_by_source_name: dict[str, str] = {}
+        name_backends: dict[str, set[str]] = {}
         configured: set[str] = set()
         modes = config.get("modes", {})
         if isinstance(modes, Mapping):
@@ -105,9 +128,18 @@ class BackendRouter:
                 for source in sources:
                     if not isinstance(source, Mapping):
                         continue
+                    effective_backend = self.resolve(source, mode_backend=mode_backend)
                     if mode_backend is not None:
-                        self._mode_backend_by_source_id[id(source)] = mode_backend
-                    configured.add(self.resolve(source, mode_backend=mode_backend))
+                        self._mode_backend_by_source_key[_source_key(source)] = mode_backend
+                    source_name = _non_empty_str(source.get("name"))
+                    if source_name is not None:
+                        name_backends.setdefault(source_name, set()).add(effective_backend)
+                    configured.add(effective_backend)
+        for source_name, backends in name_backends.items():
+            if len(backends) == 1:
+                only_backend = next(iter(backends))
+                if only_backend != self._default_backend:
+                    self._mode_backend_by_source_name[source_name] = only_backend
         if not configured:
             configured.add(self._default_backend)
         self._configured_backends: frozenset[str] = frozenset(configured)
@@ -123,7 +155,11 @@ class BackendRouter:
             return source_backend
         resolved_mode = _non_empty_str(mode_backend)
         if resolved_mode is None:
-            resolved_mode = self._mode_backend_by_source_id.get(id(source))
+            resolved_mode = self._mode_backend_by_source_key.get(_source_key(source))
+        if resolved_mode is None:
+            source_name = _non_empty_str(source.get("name"))
+            if source_name is not None:
+                resolved_mode = self._mode_backend_by_source_name.get(source_name)
         if resolved_mode is not None:
             return resolved_mode
         return self._default_backend

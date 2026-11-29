@@ -15,7 +15,7 @@ The standalone IPC target is `dank-lookup`; the optional DMS target is
 |---|---|
 | `prepare(source) -> request_id` | Increment sequence, show/reset the loading card immediately, and return correlation id before clipboard capture. |
 | `capturePrepared(request_id, source)` | Start explicit selection capture for the active prepared request. A stale id is rejected; no query enters IPC argv. |
-| `changeMode(mode)` | Re-run the in-memory query with a `mode_change` envelope. |
+| `changeMode(mode)` | Switch locally to an already-loaded mode in `results_by_mode` without a backend round-trip. |
 | `changeSource(source)` | Re-run the in-memory query with a `source_change` envelope. |
 | `relookup(source, mode)` | Re-run the in-memory query with a `relookup` envelope. |
 | `status()` | Return phase, sequence, and visible state; no query text. |
