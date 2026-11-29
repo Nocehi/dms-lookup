@@ -34,7 +34,11 @@ fn main() {
         match args[i].as_str() {
             "--lang" => {
                 i += 1;
-                lang = Some(args[i].clone());
+                let Some(value) = args.get(i) else {
+                    eprintln!("missing value for --lang (use zh or ja)");
+                    std::process::exit(1);
+                };
+                lang = Some(value.clone());
             }
             "--json" => {
                 json_output = true;
@@ -64,10 +68,26 @@ fn main() {
         std::process::exit(1);
     }
 
-    let mut text = String::new();
-    io::stdin()
-        .read_to_string(&mut text)
-        .expect("failed to read stdin");
+    const MAX_STDIN_BYTES: usize = 65_536;
+    let mut buf = Vec::new();
+    if let Err(err) = io::stdin()
+        .take((MAX_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+    {
+        eprintln!("failed to read stdin: {err}");
+        std::process::exit(1);
+    }
+    if buf.len() > MAX_STDIN_BYTES {
+        eprintln!("stdin exceeds 64 KiB safety limit");
+        std::process::exit(1);
+    }
+    let text = match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(_) => {
+            eprintln!("stdin is not valid UTF-8");
+            std::process::exit(1);
+        }
+    };
     let text = text.trim();
 
     if text.is_empty() {

@@ -827,6 +827,66 @@ class ExactMatchAndRouterTests(unittest.TestCase):
         self.assertTrue(recorded_source["use_lemmas"])
         self.assertNotIn("location", recorded_source)
 
+    def test_router_identical_source_key_across_backends_routes_by_mode_backend(self):
+        shared_source = {"name": "Shared", "when": "latin", "exact_only": True}
+        config = {
+            "version": 2,
+            "default_backend": "sdcv",
+            "modes": {
+                "mode_a": {
+                    "label": "Mode A",
+                    "enabled": True,
+                    "default_for": ["latin"],
+                    "backend": "a",
+                    "sources": [dict(shared_source)],
+                },
+                "mode_b": {
+                    "label": "Mode B",
+                    "enabled": True,
+                    "default_for": ["latin"],
+                    "backend": "b",
+                    "sources": [dict(shared_source)],
+                },
+            },
+        }
+        be_a = StubBackend(
+            backend_id="a",
+            installed={"Shared": True},
+            entries={("Shared", "word"): [{"dict": "Shared", "word": "word", "definition": "from A"}]},
+        )
+        be_b = StubBackend(
+            backend_id="b",
+            installed={"Shared": True},
+            entries={("Shared", "word"): [{"dict": "Shared", "word": "word", "definition": "from B"}]},
+        )
+        router = BackendRouter(config, factories={"a": lambda: be_a, "b": lambda: be_b})
+
+        # Ambiguous _source_key without mode_backend must not silently resolve to either mode backend.
+        self.assertEqual(router.resolve(dict(shared_source)), "sdcv")
+        self.assertEqual(router.resolve(dict(shared_source), mode_backend="a"), "a")
+        self.assertEqual(router.resolve(dict(shared_source), mode_backend="b"), "b")
+        self.assertTrue(router.source_installed(dict(shared_source), mode_backend="a"))
+        self.assertTrue(router.source_installed(dict(shared_source), mode_backend="b"))
+
+        entries_a, warn_a = router.query(
+            dict(shared_source), "word", candidates=CANDIDATES_VARIANTS, mode_backend="a"
+        )
+        entries_b, warn_b = router.query(
+            dict(shared_source), "word", candidates=CANDIDATES_VARIANTS, mode_backend="b"
+        )
+        self.assertIsNone(warn_a)
+        self.assertIsNone(warn_b)
+        self.assertEqual(entries_a[0]["definition"], "from A")
+        self.assertEqual(entries_b[0]["definition"], "from B")
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg_path = pathlib.Path(directory) / "config.json"
+            cfg_path.write_text(json.dumps(config), encoding="utf-8")
+            result, _ = lookup("word", config_path=cfg_path, client=router)
+        self.assertEqual(result["backend"], "mixed")
+        self.assertIn("from A", result["results_by_mode"]["mode_a"]["body"])
+        self.assertIn("from B", result["results_by_mode"]["mode_b"]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

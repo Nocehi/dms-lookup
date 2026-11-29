@@ -1798,10 +1798,17 @@ def _lookup_modes(
     warnings: set[str] = set()
     max_entry, max_body, max_inline_full = _preview_limits(config)
 
+    use_router = isinstance(client, BackendRouter)
     for mode_key, raw_mode in config.get("modes", {}).items():
         if not isinstance(raw_mode, Mapping) or not raw_mode.get("enabled", True):
             continue
         mode_key = str(mode_key)
+        raw_backend = raw_mode.get("backend")
+        mode_backend = (
+            raw_backend.strip()
+            if isinstance(raw_backend, str) and raw_backend.strip()
+            else None
+        )
         mode_preferences[mode_key] = {"show_related": bool(raw_mode.get("show_related", False))}
         all_sources = [source for source in raw_mode.get("sources", []) if isinstance(source, Mapping)]
         matching_sources = [source for source in all_sources if source_matches(source, features)]
@@ -1809,7 +1816,11 @@ def _lookup_modes(
         unknown_sources: list[str] = []
         source_states: dict[int, bool | None] = {}
         for source in all_sources:
-            state = client.source_installed(source)
+            state = (
+                client.source_installed(source, mode_backend=mode_backend)
+                if use_router
+                else client.source_installed(source)
+            )
             source_states[id(source)] = state
             if state is True:
                 installed_sources.append(str(source.get("name", "")))
@@ -1852,7 +1863,15 @@ def _lookup_modes(
                 candidate_policy = CANDIDATES_VARIANTS
             else:
                 candidate_policy = CANDIDATES_ALL
-            entries, warning = client.query(source, query, candidates=candidate_policy)
+            if use_router:
+                entries, warning = client.query(
+                    source,
+                    query,
+                    candidates=candidate_policy,
+                    mode_backend=mode_backend,
+                )
+            else:
+                entries, warning = client.query(source, query, candidates=candidate_policy)
             if warning:
                 warnings.add(warning)
                 if warning in client.incomplete_warnings:

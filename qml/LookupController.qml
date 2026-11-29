@@ -256,12 +256,13 @@ Item {
             return requestId
         }
 
+        var backendMode = requestedMode === detectMode ? "" : requestedMode
         var envelope = {
             action: trimmed(action) || "lookup",
             request_id: requestId,
             sequence: sequence,
             source: selectionSource,
-            mode: requestedMode,
+            mode: backendMode,
             query: normalized
         }
         if (configPath !== "")

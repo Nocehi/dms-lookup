@@ -79,6 +79,7 @@ required_sources=(
     bin/dank-lookup
     bin/dank-lookup-selection
     lib/dank_lookup_core.py
+    lib/dank_lookup_backend.py
     lib/dank_lookup_runtime.py
     lib/dank_lookup_sdcv_stdin.py
     lib/dank_lookup_detectors.py
@@ -301,6 +302,7 @@ install_managed 755 "$REPO_ROOT/language-packs/dank-lookup-language-packs" \
     home_bin dank-lookup-language-packs
 
 install_managed 644 "$REPO_ROOT/lib/dank_lookup_core.py" app_lib dank_lookup_core.py
+install_managed 644 "$REPO_ROOT/lib/dank_lookup_backend.py" app_lib dank_lookup_backend.py
 install_managed 644 "$REPO_ROOT/lib/dank_lookup_runtime.py" app_lib dank_lookup_runtime.py
 install_managed 644 "$REPO_ROOT/lib/dank_lookup_sdcv_stdin.py" \
     app_lib dank_lookup_sdcv_stdin.py

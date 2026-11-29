@@ -113,7 +113,9 @@ class BackendRouter:
         self._default_backend = _non_empty_str(config.get("default_backend")) or "sdcv"
 
         self._mode_backend_by_source_key: dict[tuple[tuple[str, Any], ...], str] = {}
+        self._ambiguous_source_keys: set[tuple[tuple[str, Any], ...]] = set()
         self._mode_backend_by_source_name: dict[str, str] = {}
+        key_backends: dict[tuple[tuple[str, Any], ...], set[str]] = {}
         name_backends: dict[str, set[str]] = {}
         configured: set[str] = set()
         modes = config.get("modes", {})
@@ -128,13 +130,25 @@ class BackendRouter:
                 for source in sources:
                     if not isinstance(source, Mapping):
                         continue
-                    effective_backend = self.resolve(source, mode_backend=mode_backend)
-                    if mode_backend is not None:
-                        self._mode_backend_by_source_key[_source_key(source)] = mode_backend
+                    source_backend = _non_empty_str(source.get("backend"))
+                    effective_backend = (
+                        source_backend or mode_backend or self._default_backend
+                    )
+                    if source_backend is None:
+                        key_backends.setdefault(_source_key(source), set()).add(
+                            effective_backend
+                        )
                     source_name = _non_empty_str(source.get("name"))
                     if source_name is not None:
                         name_backends.setdefault(source_name, set()).add(effective_backend)
                     configured.add(effective_backend)
+        for source_key, backends in key_backends.items():
+            if len(backends) == 1:
+                only_backend = next(iter(backends))
+                if only_backend != self._default_backend:
+                    self._mode_backend_by_source_key[source_key] = only_backend
+            elif len(backends) > 1:
+                self._ambiguous_source_keys.add(source_key)
         for source_name, backends in name_backends.items():
             if len(backends) == 1:
                 only_backend = next(iter(backends))
@@ -154,14 +168,18 @@ class BackendRouter:
         if source_backend is not None:
             return source_backend
         resolved_mode = _non_empty_str(mode_backend)
-        if resolved_mode is None:
-            resolved_mode = self._mode_backend_by_source_key.get(_source_key(source))
-        if resolved_mode is None:
+        if resolved_mode is not None:
+            return resolved_mode
+        source_key = _source_key(source)
+        if source_key not in self._ambiguous_source_keys:
+            resolved_mode = self._mode_backend_by_source_key.get(source_key)
+            if resolved_mode is not None:
+                return resolved_mode
             source_name = _non_empty_str(source.get("name"))
             if source_name is not None:
                 resolved_mode = self._mode_backend_by_source_name.get(source_name)
-        if resolved_mode is not None:
-            return resolved_mode
+                if resolved_mode is not None:
+                    return resolved_mode
         return self._default_backend
 
     def _get_backend(self, backend_id: str) -> DictionaryBackend | None:
@@ -287,8 +305,12 @@ class BackendRouter:
         for backend in self._backends.values():
             backend.budget_exhausted = bool(value)
 
-    def source_installed(self, source: Mapping[str, Any]) -> bool | None:
-        backend_id = self.resolve(source)
+    def source_installed(
+        self,
+        source: Mapping[str, Any],
+        mode_backend: str | None = None,
+    ) -> bool | None:
+        backend_id = self.resolve(source, mode_backend=mode_backend)
         backend = self._get_backend(backend_id)
         if backend is None or not backend.available:
             return False
@@ -300,8 +322,9 @@ class BackendRouter:
         query: str,
         *,
         candidates: str = "all",
+        mode_backend: str | None = None,
     ) -> tuple[list[Entry], str | None]:
-        backend_id = self.resolve(source)
+        backend_id = self.resolve(source, mode_backend=mode_backend)
         backend = self._get_backend(backend_id)
         if backend is None:
             return [], "unknown_backend"

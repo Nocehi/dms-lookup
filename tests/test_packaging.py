@@ -693,6 +693,70 @@ class PackagingMatrixTests(unittest.TestCase):
         self.run_script("uninstall-user.sh", expected=1)
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
 
+    def test_installed_backend_module_is_importable_and_executable_in_isolated_home(self):
+        manifest = self.install()
+        backend_path = self.roots["app_lib"] / "dank_lookup_backend.py"
+        self.assertIn("dank_lookup_backend.py", manifest["roots"]["app_lib"])
+        self.assertTrue(backend_path.is_file())
+
+        isolated_env = self.env.copy()
+        isolated_env.pop("DANK_LOOKUP_LIBDIR", None)
+        isolated_env.pop("PYTHONPATH", None)
+        runtime_dir = self.base / "runtime"
+        runtime_dir.mkdir()
+        runtime_dir.chmod(0o700)
+        isolated_env.update(
+            {
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "DANK_LOOKUP_BACKEND_IDLE_TIMEOUT": "0.1",
+                "DANK_LOOKUP_SDCV": str(self.base / "no-such-sdcv"),
+            }
+        )
+
+        import_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    "sys.path.insert(0, sys.argv[1]); "
+                    "import dank_lookup_backend, dank_lookup_core; "
+                    "assert pathlib.Path(dank_lookup_backend.__file__).resolve() "
+                    "== pathlib.Path(sys.argv[1], 'dank_lookup_backend.py').resolve(); "
+                    "print(dank_lookup_backend.BackendRouter.__name__)"
+                ),
+                str(self.roots["app_lib"]),
+            ],
+            cwd=self.base,
+            env=isolated_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            import_probe.returncode, 0, import_probe.stdout + import_probe.stderr
+        )
+        self.assertEqual(import_probe.stdout.strip(), "BackendRouter")
+
+        cli_probe = subprocess.run(
+            [str(self.roots["home_bin"] / "dank-lookup"), "lookup"],
+            input="smoke",
+            cwd=self.base,
+            env=isolated_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(cli_probe.returncode, 0, cli_probe.stdout + cli_probe.stderr)
+        payload = json.loads(cli_probe.stdout)
+        self.assertTrue(payload["config"]["loaded"])
+        self.assertEqual(payload["backend"], "unavailable")
+        self.assertEqual(payload["error"]["code"], "sdcv_missing")
+
 
 if __name__ == "__main__":
     unittest.main()
